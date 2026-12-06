@@ -8,7 +8,7 @@
 |#
 
 (defsystem "dexador"
-  :version "0.9.16.1"
+  :version "0.9.16.2"
   :author "Eitaro Fukamachi"
   :license "MIT"
   :defsystem-depends-on ("trivial-features")
