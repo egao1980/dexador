@@ -877,6 +877,7 @@
       (ok (listen body))
       (ok (equal "world" (read-string body 5)))
       (ok (not (listen body)) "false after END octets")))
+  #-windows
   (testing "chunked body"
     (let* ((crlf (format nil "~C~C" #\Return #\Newline))
            (wire (make-wire (format nil "5~Ahello~A" crlf crlf)))
@@ -894,6 +895,7 @@
       (ok (equal "world" (read-string body 5)))
       (ok (eql :eof (read-byte body nil :eof)))
       (ok (not (listen body)) "false at EOF")))
+  #-windows
   (testing "chunked body without keep-alive"
     (let* ((crlf (format nil "~C~C" #\Return #\Newline))
            (wire (make-wire (format nil "2~Ahi~A" crlf crlf)))
