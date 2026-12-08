@@ -23,7 +23,8 @@
   (:import-from :dexador.error
                 :http-request-failed
                 :http-request-not-found
-                :socks5-proxy-request-failed)
+                :socks5-proxy-request-failed
+                :http-proxy-connect-failed)
   (:import-from :usocket
                 :socket-connect
                 :socket-stream)
@@ -175,7 +176,8 @@
         (fast-write-sequence buf headers-data))
       (funcall parser buf))
     (unless header-finished-p
-      (error "maybe invalid header"))
+      ;; The connection ended before the end of the response head.
+      (error (quote end-of-file) :stream stream))
     (cond
       ((not read-body)
        (setq body stream))
@@ -273,12 +275,41 @@
          buffer)
         (fast-write-sequence +crlf+ buffer)))))
 
+(defun read-timeout-condition-p (condition)
+  "True when CONDITION is a read timeout: usocket's, SBCL's fd-stream
+   IO-TIMEOUT, or one cl+ssl's Lisp BIO caught and reported as an SSL error
+   (its message names the Lisp condition)."
+  (or (typep condition 'usocket:timeout-error)
+      #+sbcl (typep condition 'sb-sys:io-timeout)
+      (let ((text (ignore-errors (princ-to-string condition))))
+        (and text
+             (search "TIMEOUT in the Lisp BIO" text :test #'char-equal)
+             t))))
+
+(defparameter +crlf-string+ (coerce (list #\Return #\Newline) (quote string)))
+
 (defun make-connect-stream (uri version stream &optional proxy-auth)
   (let ((header (with-fast-output (buffer)
                   (write-connect-header uri version buffer proxy-auth))))
     (write-sequence header stream)
     (force-output stream)
-    (read-until-crlf*2 stream)
+    (let* ((head (map 'string #'code-char (read-until-crlf*2 stream)))
+           (status-line (subseq head 0 (or (search +crlf-string+ head) (length head))))
+           (start (position #\Space status-line))
+           (end (and start (position #\Space status-line :start (1+ start))))
+           (status (and start (parse-integer status-line :start (1+ start) :end end
+                                                         :junk-allowed t))))
+      ;; Only a 2xx opens the tunnel (RFC 9110 §9.3.6). Anything else is the
+      ;; proxy's own answer: its body must not reach the TLS handshake.
+      (unless (and status (<= 200 status 299))
+        (close stream :abort t)
+        (error 'http-proxy-connect-failed
+               :status (or status 0)
+               :reason (and end (string-trim " " (subseq status-line (1+ end))))
+               :headers head
+               :body nil
+               :uri uri
+               :method :connect)))
     stream))
 
 (defun make-proxy-authorization (uri)
@@ -633,8 +664,11 @@
                                              ;; This solves https://github.com/fukamachi/dexador/issues/137 issue.
                                              (not http-request-failed))
                                          (lambda (e)
-                                           (declare (ignorable e))
-                                           (maybe-try-again-without-reusing-stream))))
+                                           ;; A read timeout is the server being slow, not a
+                                           ;; stale keep-alive connection: resending would
+                                           ;; double the wait and the request.
+                                           (unless (read-timeout-condition-p e)
+                                             (maybe-try-again-without-reusing-stream)))))
                           ,@body)
                       (retry-request () :report "Retry the same request."
                         (return-from request (apply #'request uri args)))
