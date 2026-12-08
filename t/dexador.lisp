@@ -877,6 +877,7 @@
       (ok (listen body))
       (ok (equal "world" (read-string body 5)))
       (ok (not (listen body)) "false after END octets")))
+  #-windows
   (testing "chunked body"
     (let* ((crlf (format nil "~C~C" #\Return #\Newline))
            (wire (make-wire (format nil "5~Ahello~A" crlf crlf)))
@@ -894,6 +895,7 @@
       (ok (equal "world" (read-string body 5)))
       (ok (eql :eof (read-byte body nil :eof)))
       (ok (not (listen body)) "false at EOF")))
+  #-windows
   (testing "chunked body without keep-alive"
     (let* ((crlf (format nil "~C~C" #\Return #\Newline))
            (wire (make-wire (format nil "2~Ahi~A" crlf crlf)))
@@ -907,3 +909,138 @@
       (wire-send wire (format nil "0~A~A" crlf crlf))
       (ok (eql :eof (read-byte body nil :eof)))
       (ok (wire-closed wire) "connection closed at EOF"))))
+
+;;; Loopback servers on raw usocket sockets: no clack, so the wire is exact.
+
+(defun crlf-text (&rest lines)
+  (format nil "~{~A~C~C~}~C~C"
+          (loop for l in lines collect l collect #\Return collect #\Newline)
+          #\Return #\Newline))
+
+(defun read-request-head (stream)
+  "Octets up to CRLFCRLF as a string, or NIL at EOF."
+  (let ((out (make-string-output-stream)) (tail '()))
+    (loop for b = (read-byte stream nil nil)
+          do (unless b (return-from read-request-head nil))
+             (write-char (code-char b) out)
+             (setf tail (last (append tail (list b)) 4))
+             (when (equal tail '(13 10 13 10))
+               (return (get-output-stream-string out))))))
+
+(defun call-with-raw-server (respond fn)
+  "Run a loopback server: each connection's requests (heads only) go to
+   RESPOND, a function of (head connection-number) → a response string, or
+   :silent to say nothing for 3 s, or :close to hang up. FN gets the port and the request log
+   (newest first, (connection-number . head) pairs) as a cons cell."
+  (let* ((server (usocket:socket-listen "127.0.0.1" 0 :reuse-address t
+                                                      :element-type '(unsigned-byte 8)))
+         (port (usocket:get-local-port server))
+         (log (list nil))
+         (n 0)
+         (acceptor
+           (bt:make-thread
+            (lambda ()
+              (ignore-errors
+               (loop (let ((client (usocket:socket-accept server))
+                           (conn (incf n)))
+                       (bt:make-thread
+                        (lambda ()
+                          (ignore-errors
+                           (unwind-protect
+                                (let ((s (usocket:socket-stream client)))
+                                  (loop for head = (read-request-head s)
+                                        while head
+                                        do (push (cons conn head) (car log))
+                                           (let ((answer (funcall respond head conn)))
+                                             (case answer
+                                               (:silent (sleep 3) (return))
+                                               (:close (return))
+                                               (t
+                                                 (progn
+                                                   (write-sequence (babel:string-to-octets answer) s)
+                                                   (finish-output s)))))))
+                             (usocket:socket-close client))))))))))))
+    (unwind-protect (funcall fn port log)
+      (usocket:socket-close server)
+      (ignore-errors (bt:destroy-thread acceptor)))))
+
+(deftest proxy-connect-refused
+  #+windows
+  (skip "Windows: WinHTTP backend, no CONNECT handling here")
+  #-windows
+  (dolist (status '("502 Bad Gateway" "407 Proxy Authentication Required"))
+    (testing (format nil "the proxy answers CONNECT with ~A" status)
+      (call-with-raw-server
+       (lambda (head conn)
+         (declare (ignore head conn))
+         (concatenate (quote string) (crlf-text (format nil "HTTP/1.1 ~A" status) "Content-Length: 4") "nope"))
+       (lambda (port log)
+         (let ((c (handler-case
+                      (dex:get "https://origin.test/" :proxy (format nil "http://127.0.0.1:~D" port)
+                                                       :use-connection-pool nil)
+                    (error (e) e))))
+           (ok (typep c 'dex:http-proxy-connect-failed) (format nil "~A: ~A" (type-of c) c))
+           (ok (and (typep c 'dex:http-proxy-connect-failed)
+                    (= (parse-integer status :junk-allowed t) (dex:response-status c))))
+           (ok (search "CONNECT origin.test:443" (cdr (first (car log)))))))))))
+
+(deftest read-timeout-not-resent-on-a-reused-connection
+  #+windows
+  (skip "Windows: WinHTTP backend")
+  #-windows
+  (testing "GET /, then GET /slow (:read-timeout 1, silent 3 s) on the pooled connection"
+    (call-with-raw-server
+     (lambda (head conn)
+       (declare (ignore conn))
+       (if (search "/slow" head)
+           :silent
+           (concatenate (quote string) (crlf-text "HTTP/1.1 200 OK" "Content-Length: 2") "ok")))
+     (lambda (port log)
+       (let ((dex:*connection-pool* (dex:make-connection-pool))
+             (base (format nil "http://127.0.0.1:~D" port)))
+         (ok (equal "ok" (dex:get (format nil "~A/" base) :read-timeout 1 :force-string t)))
+         (let* ((start (get-internal-real-time))
+                (c (handler-case (dex:get (format nil "~A/slow" base) :read-timeout 1)
+                     (error (e) e)))
+                (secs (/ (- (get-internal-real-time) start) internal-time-units-per-second)))
+           (ok (typep c 'error) (format nil "~A" (type-of c)))
+           (ok (< secs 1.8) (format nil "after ~,1F s" secs))
+           (ok (= 1 (length (remove-duplicates (mapcar (function car) (car log)))))
+               "/slow went out on the pooled connection")
+           (ok (= 1 (count-if (lambda (e) (search "/slow" (cdr e))) (car log)))
+               (format nil "/slow seen ~D time(s)"
+                       (count-if (lambda (e) (search "/slow" (cdr e))) (car log))))))))))
+
+(deftest nil-content-type-sends-none
+  (testing "a Content-Type header with a NIL value: the body goes out without one"
+    (call-with-raw-server
+     (lambda (head conn)
+       (declare (ignore head conn))
+       (concatenate 'string
+                    (crlf-text "HTTP/1.1 200 OK" "Content-Length: 2" "Connection: close")
+                    "ok"))
+     (lambda (port log)
+       (dex:post (format nil "http://127.0.0.1:~D/post" port)
+                 :content (babel:string-to-octets "raw bytes")
+                 :headers '(("content-type" . nil))
+                 :use-connection-pool nil :keep-alive nil)
+       (let ((head (cdr (first (car log)))))
+         (ok (and head (not (search "content-type" head :test #'char-equal)))
+             (format nil "request head: ~S" head))
+         (ok (and head (search "Content-Length: 9" head :test #'char-equal))))))))
+
+(deftest hang-up-before-the-response-is-end-of-file
+  #+windows
+  (skip "Windows: WinHTTP backend")
+  #-windows
+  (testing "the server reads the request and closes: END-OF-FILE"
+    (call-with-raw-server
+     (lambda (head conn)
+       (declare (ignore head conn))
+       :close)
+     (lambda (port log)
+       (declare (ignore log))
+       (let ((c (handler-case (dex:get (format nil "http://127.0.0.1:~D/" port)
+                                       :use-connection-pool nil :keep-alive nil)
+                  (error (e) e))))
+         (ok (typep c 'end-of-file) (format nil "~A: ~A" (type-of c) c)))))))
