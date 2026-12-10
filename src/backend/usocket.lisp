@@ -858,4 +858,7 @@ keeping the auth scheme so the output is still useful for debugging."
                                                  wrapped-stream)))))))
                       (finalize-connection stream (gethash "connection" response-headers) uri)
                       (setq stream nil)))))
-          (when stream (close stream))))))))
+          ;; STREAM is still set only on a non-local exit. Close with :abort:
+          ;; on TLS a graceful close sends close_notify, and on a broken
+          ;; connection its error would replace the one in flight.
+          (when stream (close stream :abort t))))))))
