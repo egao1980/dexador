@@ -865,4 +865,7 @@
                                                  wrapped-stream)))))))
                       (finalize-connection stream (gethash "connection" response-headers) uri)
                       (setq stream nil)))))
-          (when stream (close stream))))))))
+          ;; Only a non-local exit gets here with STREAM set: the request
+          ;; failed. Abort: a TLS close_notify on a broken connection signals
+          ;; its own error, which would replace the one in flight.
+          (when stream (close stream :abort t))))))))
