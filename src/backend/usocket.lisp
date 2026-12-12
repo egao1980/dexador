@@ -264,10 +264,7 @@ keeping the auth scheme so the output is still useful for debugging."
       ;; keep-alive: its LISTEN does not block (chunga's reads the next
       ;; chunk header). Without keep-alive ON-CLOSE closes the connection.
       (chunkedp
-       (setf body (make-keep-alive-stream body :chunked-stream
-                                          (let ((chunked-stream (chunga:make-chunked-stream body)))
-                                            (setf (chunga:chunked-stream-input-chunking-p chunked-stream) t)
-                                            chunked-stream) :on-close-or-eof on-close)))
+       (setf body (make-keep-alive-stream body :chunked-stream t :on-close-or-eof on-close)))
       ((and keep-alive-p content-length)
        (setf body (make-keep-alive-stream body :end content-length :on-close-or-eof on-close)))))
   (let ((body (decompress-body content-encoding body)))

@@ -1421,6 +1421,16 @@ whose car is the request log, newest first, as (connection-number . head)."
   (let ((buf (make-array n :element-type '(unsigned-byte 8))))
     (babel:octets-to-string buf :end (read-sequence buf stream))))
 
+(defun chunked-body (wire &key (keep-alive t))
+  (dexador.backend.usocket::convert-body
+   wire nil nil nil t t nil keep-alive
+   #'dexador.keep-alive-stream:keep-alive-stream-close-underlying-stream))
+
+(defun listen* (stream)
+  "LISTEN, or :BLOCKED if it read past the octets on the wire."
+  (handler-case (listen stream)
+    (would-block () :blocked)))
+
 (deftest keep-alive-stream-listen
   (testing "Content-Length body"
     (let* ((wire (make-wire "hello"))
@@ -1435,30 +1445,151 @@ whose car is the request log, newest first, as (connection-number . head)."
   (testing "chunked body"
     (let* ((crlf (format nil "~C~C" #\Return #\Newline))
            (wire (make-wire (format nil "5~Ahello~A" crlf crlf)))
-           (body (dexador.backend.usocket::convert-body
-                  wire nil nil nil t t nil t
-                  #'dexador.keep-alive-stream:keep-alive-stream-close-underlying-stream)))
-      ;; LISTEN only sees chunga's buffer: true once a read parsed the chunk.
+           (body (chunked-body wire)))
+      (ok (listen body) "first chunk is on the wire")
       (ok (eql (char-code #\h) (read-byte body)))
       (ok (listen body) "rest of the chunk is buffered")
       (ok (equal "ello" (read-string body 4)))
-      (ok (not (handler-case (listen body)
-                 (would-block () :blocked)))
-          "server holds back the next chunk: false, no read")
+      (ok (not (listen* body)) "server holds back the next chunk: false, no read")
       (wire-send wire (format nil "5~Aworld~A0~A~A" crlf crlf crlf crlf))
+      (ok (listen body) "next chunk is on the wire")
       (ok (equal "world" (read-string body 5)))
+      (ok (not (listen* body)) "false at the last chunk")
       (ok (eql :eof (read-byte body nil :eof)))
       (ok (not (listen body)) "false at EOF")))
+  (testing "chunk-size line arriving octet by octet"
+    (let* ((crlf (format nil "~C~C" #\Return #\Newline))
+           (wire (make-wire (format nil "2~Ahi" crlf)))
+           (body (chunked-body wire)))
+      (ok (equal "hi" (read-string body 2)))
+      ;; CRLF of the first chunk, then "10" CRLF: a chunk of 16 octets.
+      (loop for char across (format nil "~A10~A" crlf crlf)
+            do (wire-send wire (string char))
+               (ok (not (listen* body)) (format nil "false after ~S" char)))
+      (wire-send wire "0")
+      (ok (eq t (listen* body)) "true with the first octet of the chunk")
+      (ok (eq t (listen* body)) "and on the next call")
+      (wire-send wire (format nil "123456789abcdef~A" crlf))
+      (ok (equal "0123456789abcdef" (read-string body 16)) "no octet lost")
+      (ok (not (listen* body)))))
+  (testing "chunk extensions"
+    (let* ((crlf (format nil "~C~C" #\Return #\Newline))
+           (wire (make-wire (format nil "2;a=b~Ahi~A3 ; c=\"d\"~Ayou~A" crlf crlf crlf crlf)))
+           (body (chunked-body wire)))
+      (handler-bind ((warning #'muffle-warning)) ; chunga warns about extensions
+        (ok (listen* body))
+        (ok (equal "hi" (read-string body 2)))
+        (ok (listen* body))
+        (ok (equal "you" (read-string body 3)))
+        (ok (not (listen* body))))))
+  (testing "last chunk and trailers"
+    (let* ((crlf (format nil "~C~C" #\Return #\Newline))
+           (wire (make-wire (format nil "2~Ahi~A0~AX-Trailer: 1~A~A" crlf crlf crlf crlf crlf)))
+           (body (chunked-body wire)))
+      (ok (equal "hi" (read-string body 2)))
+      (ok (not (listen* body)) "false: only the last chunk is left")
+      (ok (not (wire-closed wire)))
+      (ok (eql :eof (read-byte body nil :eof)))
+      (ok (= (wire-pos wire) (length (wire-octets wire))) "trailers were read")
+      (ok (wire-closed wire) "ON-CLOSE-OR-EOF ran")
+      (ok (not (listen body)))))
+  (testing "reads return the same octets with LISTEN as without"
+    (let* ((crlf (format nil "~C~C" #\Return #\Newline))
+           (chunks '("a" "0123456789abcdefg" "xyz"))
+           (expected (format nil "~{~A~}" chunks))
+           (text (format nil "~{~A~}0~A~A"
+                         (loop for chunk in chunks
+                               collect (format nil "~X~A~A~A" (length chunk) crlf chunk crlf))
+                         crlf crlf))
+           ;; (first-octet end read-before) for each chunk: wire offsets of its
+           ;; first and one past its last octet, and body octets before it.
+           (layout (loop with offset = 0 and before = 0
+                         for chunk in chunks
+                         for first = (+ offset (length (format nil "~X" (length chunk))) 2)
+                         collect (list first (+ first (length chunk)) before)
+                         do (setf offset (+ first (length chunk) 2))
+                            (incf before (length chunk))))
+           (failures '()))
+      (ok (equal expected
+                 (let ((body (chunked-body (make-wire text))))
+                   (read-string body 100)))
+          "without LISTEN")
+      ;; The server stops after SPLIT octets, then sends the rest.
+      (loop for split from 0 to (length text)
+            for wire = (make-wire (subseq text 0 split))
+            for body = (chunked-body wire)
+            for out = (make-string-output-stream)
+            for complete = (loop for (nil end nil) in layout
+                                 for chunk in chunks
+                                 while (<= end split)
+                                 sum (length chunk))
+            for next-first = (first (find complete layout :key #'third))
+            do (flet ((check (what value)
+                        (unless value (push (list split what) failures))))
+                 (dotimes (i complete)
+                   (check :listen-before-read (eq t (listen* body)))
+                   (write-char (code-char (read-byte body)) out))
+                 (dotimes (i 2)
+                   (check :listen-at-split
+                          (eq (listen* body)
+                              (and next-first (< next-first split)))))
+                 (wire-send wire (subseq text split))
+                 (loop for listening = (listen* body)
+                       for byte = (read-byte body nil :eof)
+                       until (eql byte :eof)
+                       do (check :listen-after-split (eq t listening))
+                          (write-char (code-char byte) out)
+                       finally (check :listen-at-last-chunk (null listening)))
+                 (check :octets (equal expected (get-output-stream-string out)))
+                 (check :wire-read-to-end (= (wire-pos wire) (length (wire-octets wire))))))
+      (ok (null failures) "at every split of the response")))
+  (testing "chunked body on a chunga stream made by the caller"
+    (let* ((crlf (format nil "~C~C" #\Return #\Newline))
+           (wire (make-wire (format nil "2~Ahi~A2~Ayo~A" crlf crlf crlf crlf)))
+           (chunga (chunga:make-chunked-stream wire))
+           (body (progn
+                   (setf (chunga:chunked-stream-input-chunking-p chunga) t)
+                   (dexador.keep-alive-stream:make-keep-alive-stream wire :chunked-stream chunga))))
+      (ok (eql (char-code #\h) (read-byte body)))
+      (ok (listen body) "rest of the chunk is buffered")
+      (ok (eql (char-code #\i) (read-byte body)))
+      (ok (not (listen* body)) "only chunga's buffer is looked at")
+      (ok (equal "yo" (read-string body 2)))))
   (testing "chunked body without keep-alive"
     (let* ((crlf (format nil "~C~C" #\Return #\Newline))
            (wire (make-wire (format nil "2~Ahi~A" crlf crlf)))
-           (body (dexador.backend.usocket::convert-body
-                  wire nil nil nil t t nil nil
-                  #'dexador.keep-alive-stream:keep-alive-stream-close-underlying-stream)))
+           (body (chunked-body wire :keep-alive nil)))
       (ok (equal "hi" (read-string body 2)))
-      (ok (not (handler-case (listen body)
-                 (would-block () :blocked)))
-          "false, no read")
+      (ok (not (listen* body)) "false, no read")
       (wire-send wire (format nil "0~A~A" crlf crlf))
       (ok (eql :eof (read-byte body nil :eof)))
       (ok (wire-closed wire) "connection closed at EOF"))))
+
+(deftest keep-alive-stream-listen-socket
+  ;; Two chunks in one write, then the server keeps the connection open.
+  (call-with-raw-server
+   (lambda (head conn)
+     (declare (ignore head conn))
+     (let ((crlf (format nil "~C~C" #\Return #\Newline)))
+       (format nil "~A9~Adata: 1~%~%~A9~Adata: 2~%~%~A"
+               (crlf-text "HTTP/1.1 200 OK"
+                          "Content-Type: text/event-stream"
+                          "Transfer-Encoding: chunked")
+               crlf crlf crlf crlf)))
+   (lambda (port log)
+     (declare (ignore log))
+     (let ((body (dex:get (format nil "http://127.0.0.1:~A/" port)
+                          :want-stream t :force-binary t)))
+       (unwind-protect
+            (flet ((wait-for-listen ()
+                     (loop repeat 500
+                           thereis (listen body)
+                           do (sleep 0.01))))
+              (ok (wait-for-listen) "first chunk")
+              (ok (equal (format nil "data: 1~%~%") (read-string body 9)))
+              (ok (wait-for-listen) "second chunk, at the chunk boundary")
+              (ok (eql (char-code #\d) (read-byte body)))
+              (ok (equal (format nil "ata: 2~%~%") (read-string body 8)))
+              (sleep 0.2)
+              (ok (not (listen body)) "the CRLF after the chunk is not input"))
+         (close body :abort t))))))
