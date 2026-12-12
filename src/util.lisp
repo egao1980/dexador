@@ -126,7 +126,9 @@ suffix. Defaults from the no_proxy / NO_PROXY environment variable.")
 or NIL when STRING is not an IP literal."
   (let ((string (strip-ipv6-brackets string)))
     (if (find #\: string)
-        (let ((bytes (ignore-errors (ipv6-host-to-vector string))))
+        ;; usocket rejects the two-character unspecified address "::".
+        (let ((bytes (ignore-errors (ipv6-host-to-vector
+                                     (if (string= string "::") "0::" string)))))
           (when bytes
             (values (reduce (lambda (acc byte) (logior (ash acc 8) byte))
                             bytes :initial-value 0)
