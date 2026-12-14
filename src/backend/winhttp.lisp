@@ -16,6 +16,7 @@
   (:import-from #:fast-io
                 #:fast-output-stream
                 #:with-fast-output
+                #:fast-write-byte
                 #:fast-write-sequence
                 #:finish-output-stream)
   (:import-from #:babel)
@@ -94,7 +95,217 @@
      (values (make-array 0 :element-type '(unsigned-byte 8))
              preferred-content-type))))
 
-;; TODO: Try asynchronous
+;;; WinHTTP runs in asynchronous mode (WINHTTP_FLAG_ASYNC), so READ-TIMEOUT
+;;; is a deadline Lisp keeps on each read. WinHTTP's own receive timeout
+;;; fires seconds late, and a synchronous call cannot be cancelled; an
+;;; asynchronous one ends when its request handle is closed.
+
+(defconstant +WINHTTP_FLAG_ASYNC+ #x10000000)
+(defconstant +WINHTTP_ACCESS_TYPE_NO_PROXY+ 1)
+(defconstant +ERROR_WINHTTP_TIMEOUT+ 12002)
+(defconstant +WINHTTP_CALLBACK_FLAGS+
+  (logior #x00000008                    ; CONNECTED_TO_SERVER
+          #x00000800                    ; HANDLE_CLOSING
+          #x00020000                    ; HEADERS_AVAILABLE
+          #x00080000                    ; READ_COMPLETE
+          #x00200000                    ; REQUEST_ERROR
+          #x00400000))                  ; SENDREQUEST_COMPLETE
+(defconstant +read-buffer-size+ 8192)
+
+(defstruct (async-request (:constructor make-async-request ()))
+  "What WinHTTP's callback reports for one request handle."
+  (lock (bt:make-lock "dexador winhttp request"))
+  (condvar (bt:make-condition-variable))
+  (event nil)                           ; the last completion
+  (value nil)                           ; its bytes read, or its error code
+  (connected nil)
+  (closing nil)                         ; WinHttpCloseHandle was called
+  (closed nil)                         ; HANDLE_CLOSING came: no more callbacks
+  (foreign '()))
+
+(defvar *async-requests* (make-hash-table)
+  "Request handle address -> its ASYNC-REQUEST, until HANDLE_CLOSING.")
+
+(defvar *async-requests-lock* (bt:make-lock "dexador winhttp requests"))
+
+(defun find-async-request (handle)
+  (bt:with-lock-held (*async-requests-lock*)
+    (gethash (cffi:pointer-address handle) *async-requests*)))
+
+(define-status-callback async-status-callback (handle context status info info-length)
+  context                                 ; unused: a request is found by its handle
+  ;; Runs on a WinHTTP thread: nothing may unwind out of it.
+  (ignore-errors
+    (let ((state (find-async-request handle)))
+      (when state
+        (bt:with-lock-held ((async-request-lock state))
+          (case status
+            (:connected-to-server
+             (setf (async-request-connected state) t))
+            (:handle-closing
+             (setf (async-request-closed state) t))
+            ((:sendrequest-complete :headers-available :read-complete :request-error)
+             (setf (async-request-event state) status
+                   (async-request-value state)
+                   (case status
+                     (:read-complete info-length)
+                     ;; WINHTTP_ASYNC_RESULT: DWORD_PTR dwResult, DWORD dwError
+                     (:request-error
+                      (cffi:mem-ref info :uint32 (cffi:foreign-type-size :pointer)))))))
+          (bt:condition-notify (async-request-condvar state)))
+        (when (eq status :handle-closing)
+          (bt:with-lock-held (*async-requests-lock*)
+            (remhash (cffi:pointer-address handle) *async-requests*)))))))
+
+(defun open-async-session (user-agent)
+  (winhttp::with-wide-string (agent user-agent)
+    (let ((session (winhttp::%http-open agent +WINHTTP_ACCESS_TYPE_NO_PROXY+
+                                        (cffi:null-pointer) (cffi:null-pointer)
+                                        +WINHTTP_FLAG_ASYNC+)))
+      (when (cffi:null-pointer-p session)
+        (winhttp::get-last-error))
+      session)))
+
+(defun watch-async-request (req)
+  "Register REQ for ASYNC-STATUS-CALLBACK. -> its ASYNC-REQUEST"
+  (let ((state (make-async-request)))
+    (bt:with-lock-held (*async-requests-lock*)
+      (setf (gethash (cffi:pointer-address req) *async-requests*) state))
+    (when (= (cffi:pointer-address
+              (winhttp::%set-status-callback req (cffi:callback async-status-callback)
+                                             +WINHTTP_CALLBACK_FLAGS+ (cffi:null-pointer)))
+             ;; WINHTTP_INVALID_STATUS_CALLBACK
+             (ldb (byte (* 8 (cffi:foreign-type-size :pointer)) 0) -1))
+      (winhttp::get-last-error))
+    state))
+
+(defun deadline (seconds)
+  (and seconds
+       (+ (get-internal-real-time)
+          (round (* seconds internal-time-units-per-second)))))
+
+(defun wait-on (state end)
+  "Wait for STATE's next callback, until END (NIL: no end), holding its lock.
+   -> NIL when END has passed"
+  (if (null end)
+      (progn (bt:condition-wait (async-request-condvar state) (async-request-lock state))
+        t)
+      (let ((left (/ (- end (get-internal-real-time))
+                     (float internal-time-units-per-second))))
+        (when (plusp left)
+          (bt:condition-wait (async-request-condvar state) (async-request-lock state)
+                             :timeout left)
+          t))))
+
+(defun close-async-request (req state &optional (wait 5))
+  "Close REQ, once; this cancels a pending call. Then wait up to WAIT seconds
+   for HANDLE_CLOSING, after which WinHTTP no longer touches the request's
+   buffers. -> true when it came"
+  (let ((first nil))
+    (bt:with-lock-held ((async-request-lock state))
+      (unless (async-request-closing state)
+        (setf (async-request-closing state) t
+              first t)))
+    (when first
+      (winhttp::%close-handle req))
+    (let ((end (deadline wait)))
+      (bt:with-lock-held ((async-request-lock state))
+        (loop until (async-request-closed state)
+              unless (wait-on state end)
+                do (return nil)
+              finally (return t))))))
+
+(defun async-call (req state wanted call read-timeout &key connect-phase connect-timeout)
+  "Start CALL, a WinHTTP call on REQ that completes with the WANTED callback,
+   and wait for it. -> its value (bytes read for :READ-COMPLETE). Waits
+   READ-TIMEOUT seconds; with CONNECT-PHASE, CONNECT-TIMEOUT until the
+   connection is made and READ-TIMEOUT from then. NIL: no limit. A
+   REQUEST_ERROR signals WIN-ERROR with its code. When the time is up, REQ
+   is closed and WIN-ERROR signalled with ERROR_WINHTTP_TIMEOUT, as WinHTTP's
+   own timeout does."
+  (bt:with-lock-held ((async-request-lock state))
+    (setf (async-request-event state) nil
+          (async-request-value state) nil))
+  (unless (funcall call)
+    (winhttp::get-last-error))
+  (let ((end (deadline (if connect-phase connect-timeout read-timeout))))
+    (bt:with-lock-held ((async-request-lock state))
+      (loop
+        (let ((event (async-request-event state)))
+          (cond ((eq event wanted)
+                 (return-from async-call (async-request-value state)))
+                ((eq event :request-error)
+                 (error 'winhttp::win-error :code (async-request-value state)))))
+        (when (and connect-phase (async-request-connected state))
+          (setf connect-phase nil
+                end (deadline read-timeout)))
+        (unless (wait-on state end)
+          (return)))))
+  (close-async-request req state)
+  (error 'winhttp::win-error :code +ERROR_WINHTTP_TIMEOUT+))
+
+(defun foreign-octets (octets)
+  "A foreign copy of OCTETS, or NIL when there are none."
+  (let ((n (length octets)))
+    (when (plusp n)
+      (let ((pointer (cffi:foreign-alloc :uint8 :count n)))
+        (dotimes (i n pointer)
+          (setf (cffi:mem-aref pointer :uint8 i) (aref octets i)))))))
+
+(defun async-send-request (req state content connect-timeout read-timeout)
+  "WinHttpSendRequest with CONTENT, an octet vector, as the body."
+  (let* ((length (length content))
+         (payload (foreign-octets content)))
+    (when payload
+      (push payload (async-request-foreign state)))
+    (async-call req state :sendrequest-complete
+                (lambda ()
+                  (winhttp::%send-request req (cffi:null-pointer) 0
+                                          (or payload (cffi:null-pointer))
+                                          length length (cffi:null-pointer)))
+                read-timeout
+                :connect-phase t :connect-timeout connect-timeout)))
+
+(defun async-receive-response (req state read-timeout)
+  (async-call req state :headers-available
+              (lambda () (winhttp::%receive-response req (cffi:null-pointer)))
+              read-timeout))
+
+(defun async-read-body (req state read-timeout)
+  "The response body, each read waiting READ-TIMEOUT seconds at most."
+  (let ((buffer (cffi:foreign-alloc :uint8 :count +read-buffer-size+)))
+    (push buffer (async-request-foreign state))
+    (with-fast-output (body :vector)
+      (loop for bytes = (async-call req state :read-complete
+                                    (lambda ()
+                                      (winhttp::%read-data req buffer +read-buffer-size+
+                                                           (cffi:null-pointer)))
+                                    read-timeout)
+            until (zerop bytes)
+            do (dotimes (i bytes)
+                 (fast-write-byte (cffi:mem-aref buffer :uint8 i) body))))))
+
+(defmacro with-async-http ((var user-agent) &body body)
+  "Like WITH-HTTP, for an asynchronous session."
+  `(let ((,var (open-async-session ,user-agent)))
+     (unwind-protect (progn ,@body)
+       (close-handle ,var))))
+
+(defmacro with-async-request ((var state hconn &key verb url https-p) &body body)
+  "Like WITH-REQUEST, on an asynchronous session; STATE is bound to the
+   request's ASYNC-REQUEST. Its foreign buffers are freed once WinHTTP has
+   closed the request."
+  `(let ((,var (http-open-request ,hconn :verb ,verb :url ,url :https-p ,https-p))
+         (,state nil))
+     (unwind-protect
+          (progn
+            (setf ,state (watch-async-request ,var))
+            ,@body)
+       (if ,state
+           (when (close-async-request ,var ,state)
+             (mapc #'cffi:foreign-free (async-request-foreign ,state)))
+           (close-handle ,var)))))
+
 (defun request (uri &rest args
                             &key (method :get) (version 1.1)
                             content headers
@@ -152,13 +363,13 @@
             (setf headers
                   (append headers
                           `(("Cookie" . ,(write-cookie-header cookies))))))))
-      (with-http (session (or user-agent *default-user-agent*))
+      (with-async-http (session (or user-agent *default-user-agent*))
         (with-connect (conn session (quri:uri-host uri) (quri:uri-port uri))
-          (with-request (req conn :verb method
-                                  :url (format nil "~@[~A~]~@[?~A~]"
-                                               (quri:uri-path uri)
-                                               (quri:uri-query uri))
-                                  :https-p (equalp (quri:uri-scheme uri) "https"))
+          (with-async-request (req state conn :verb method
+                                        :url (format nil "~@[~A~]~@[?~A~]"
+                                                     (quri:uri-path uri)
+                                                     (quri:uri-query uri))
+                                        :https-p (equalp (quri:uri-scheme uri) "https"))
             (cond
               ((quri:uri-userinfo uri)
                (destructuring-bind (user pass) (split-sequence #\: (quri:uri-userinfo uri))
@@ -190,12 +401,12 @@
 
             (when connect-timeout
               (set-timeouts req
-                            :connect (* 1000 connect-timeout)
-                            :recv (* 1000 read-timeout)))
+                            :connect (round (* 1000 connect-timeout))
+                            :recv (and read-timeout (round (* 1000 read-timeout)))))
 
-            (send-request req content)
+            (async-send-request req state content connect-timeout read-timeout)
 
-            (receive-response req)
+            (async-receive-response req state read-timeout)
 
             (let ((status (query-status-code req))
                   (response-headers (query-headers* req)))
@@ -247,11 +458,7 @@
                                       :method method
                                       args))))
 
-              (let ((body (with-fast-output (body :vector)
-                            (loop with buffer = (make-array 1024 :element-type '(unsigned-byte 8))
-                                  for bytes = (read-data req buffer)
-                                  until (zerop bytes)
-                                  do (fast-write-sequence buffer body 0 bytes)))))
+              (let ((body (async-read-body req state read-timeout)))
                 (when (gethash "content-encoding" response-headers)
                   (setf body
                         (decompress-body
