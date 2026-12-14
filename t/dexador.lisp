@@ -929,8 +929,10 @@
 
 (defun call-with-raw-server (respond fn)
   "Run a loopback server: each connection's requests (heads only) go to
-   RESPOND, a function of (head connection-number) → a response string, or
-   :silent to say nothing for 3 s, or :close to hang up. FN gets the port and the request log
+   RESPOND, a function of (head connection-number) → a response string;
+   :silent to say nothing for 3 s, or a number of seconds to say nothing for;
+   :close to hang up; or a list of strings to send and seconds to wait in
+   between. FN gets the port and the request log
    (newest first, (connection-number . head) pairs) as a cons cell."
   (let* ((server (usocket:socket-listen "127.0.0.1" 0 :reuse-address t
                                                       :element-type '(unsigned-byte 8)))
@@ -941,25 +943,30 @@
            (bt:make-thread
             (lambda ()
               (ignore-errors
-               (loop (let ((client (usocket:socket-accept server))
-                           (conn (incf n)))
-                       (bt:make-thread
-                        (lambda ()
-                          (ignore-errors
-                           (unwind-protect
-                                (let ((s (usocket:socket-stream client)))
-                                  (loop for head = (read-request-head s)
-                                        while head
-                                        do (push (cons conn head) (car log))
-                                           (let ((answer (funcall respond head conn)))
-                                             (case answer
-                                               (:silent (sleep 3) (return))
-                                               (:close (return))
-                                               (t
-                                                 (progn
-                                                   (write-sequence (babel:string-to-octets answer) s)
-                                                   (finish-output s)))))))
-                             (usocket:socket-close client))))))))))))
+                (loop (let ((client (usocket:socket-accept server))
+                            (conn (incf n)))
+                        (bt:make-thread
+                         (lambda ()
+                           (ignore-errors
+                             (unwind-protect
+                                  (let ((s (usocket:socket-stream client)))
+                                    (flet ((send (text)
+                                             (write-sequence (babel:string-to-octets text) s)
+                                             (finish-output s)))
+                                      (loop for head = (read-request-head s)
+                                            while head
+                                            do (push (cons conn head) (car log))
+                                               (let ((answer (funcall respond head conn)))
+                                                 (cond ((eq answer :silent) (sleep 3) (return))
+                                                       ((eq answer :close) (return))
+                                                       ((realp answer) (sleep answer) (return))
+                                                       ((listp answer)
+                                                        (dolist (part answer)
+                                                          (if (realp part)
+                                                              (sleep part)
+                                                              (send part))))
+                                                       (t (send answer)))))))
+                               (usocket:socket-close client))))))))))))
     (unwind-protect (funcall fn port log)
       (usocket:socket-close server)
       (ignore-errors (bt:destroy-thread acceptor)))))
@@ -1044,3 +1051,63 @@
                                        :use-connection-pool nil :keep-alive nil)
                   (error (e) e))))
          (ok (typep c 'end-of-file) (format nil "~A: ~A" (type-of c) c)))))))
+
+(defun timed-get (url &rest args)
+  "DEX:GET URL with ARGS. → (values response-body-or-condition seconds)"
+  (let* ((start (get-internal-real-time))
+         (result (handler-case (apply #'dex:get url args)
+                   (error (e) e))))
+    (values result
+            (/ (- (get-internal-real-time) start)
+               (float internal-time-units-per-second)))))
+
+(deftest read-timeout-on-a-silent-server
+  (dolist (read-timeout '(1 1.5))
+    (testing (format nil "no response for 4 s, :read-timeout ~A: an error after ~A s"
+                     read-timeout read-timeout)
+      (call-with-raw-server
+       (lambda (head conn)
+         (declare (ignore head conn))
+         4)
+       (lambda (port log)
+         (declare (ignore log))
+         (multiple-value-bind (result secs)
+             (timed-get (format nil "http://127.0.0.1:~D/" port)
+                        :connect-timeout 5 :read-timeout read-timeout
+                        :use-connection-pool nil :keep-alive nil)
+           (ok (typep result 'error) (format nil "got ~A after ~,2F s" (type-of result) secs))
+           (ok (< (- read-timeout 0.2) secs (+ read-timeout 0.6))
+               (format nil "after ~,2F s" secs))))))))
+
+(deftest read-timeout-on-a-stalled-body
+  (testing "the head and 3 of 10 body octets, then 4 s of silence, :read-timeout 1"
+    (call-with-raw-server
+     (lambda (head conn)
+       (declare (ignore head conn))
+       (list (concatenate 'string
+                          (crlf-text "HTTP/1.1 200 OK" "Content-Length: 10" "Connection: close")
+                          "abc")
+             4))
+     (lambda (port log)
+       (declare (ignore log))
+       (multiple-value-bind (result secs)
+           (timed-get (format nil "http://127.0.0.1:~D/" port)
+                      :connect-timeout 5 :read-timeout 1
+                      :use-connection-pool nil :keep-alive nil)
+         (ok (typep result 'error) (format nil "got ~A after ~,2F s" (type-of result) secs))
+         (ok (< secs 1.8) (format nil "after ~,2F s" secs)))))))
+
+(deftest read-timeout-is-per-read
+  (testing "a body that arrives an octet each 0.6 s for 2.4 s, :read-timeout 1: all of it"
+    (call-with-raw-server
+     (lambda (head conn)
+       (declare (ignore head conn))
+       (list (crlf-text "HTTP/1.1 200 OK" "Content-Length: 5" "Connection: close")
+             "a" 0.6 "b" 0.6 "c" 0.6 "d" 0.6 "e"))
+     (lambda (port log)
+       (declare (ignore log))
+       (multiple-value-bind (result secs)
+           (timed-get (format nil "http://127.0.0.1:~D/" port)
+                      :connect-timeout 5 :read-timeout 1 :force-string t
+                      :use-connection-pool nil :keep-alive nil)
+         (ok (equal "abcde" result) (format nil "got ~A after ~,2F s" result secs)))))))
