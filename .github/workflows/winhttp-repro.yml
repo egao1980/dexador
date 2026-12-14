@@ -1,0 +1,100 @@
+# Fork-only: reproduce the WinHTTP :read-timeout lateness on vanilla
+# upstream dexador (plain SBCL + Quicklisp), before and after the fix.
+name: winhttp-read-timeout-repro
+
+on:
+  push:
+    branches: [agent/winhttp-read-timeout-repro-17fc]
+  workflow_dispatch:
+
+env:
+  SBCL_VERSION: 2.6.11
+  UPSTREAM_SHA: cf8c16ff7d6a84e2e3ebb7e1a9c403df2eaf4e03   # fukamachi/dexador master
+  FIX_SHA: a411e37fafe110a8ae038d29febb8a67eaca4175        # agent/winhttp-read-deadline-17fc
+
+jobs:
+  repro:
+    name: ${{ matrix.variant }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [before, after]
+    steps:
+      - name: Checkout repro script
+        uses: actions/checkout@v4
+        with:
+          path: repro-branch
+
+      - name: Checkout dexador
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FIX_SHA }}
+          path: dexador
+          fetch-depth: 0
+
+      - name: "before: upstream src, only the new tests from the fix commit"
+        if: matrix.variant == 'before'
+        shell: bash
+        working-directory: dexador
+        run: |
+          git checkout "$UPSTREAM_SHA" -- src dexador.asd
+          echo "Differs from upstream $UPSTREAM_SHA in:"
+          git diff --stat "$UPSTREAM_SHA"
+
+      - name: "after: the fix commit"
+        if: matrix.variant == 'after'
+        shell: bash
+        working-directory: dexador
+        run: |
+          git log --oneline -2
+          git diff --stat "$UPSTREAM_SHA"
+
+      - name: Install SBCL
+        shell: pwsh
+        run: |
+          curl.exe -sSL --retry 3 -o sbcl.msi "https://downloads.sourceforge.net/project/sbcl/sbcl/$env:SBCL_VERSION/sbcl-$env:SBCL_VERSION-x86-64-windows-binary.msi"
+          Start-Process msiexec -ArgumentList '/i','sbcl.msi','/qn','/norestart' -Wait
+          $exe = Get-ChildItem -Path 'C:\Program Files' -Recurse -Filter sbcl.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          "$($exe.DirectoryName)" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "SBCL_HOME=$($exe.DirectoryName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          & $exe.FullName --version
+
+      - name: Install Quicklisp, link dexador
+        shell: bash
+        run: |
+          curl -sSL --retry 3 -o quicklisp.lisp https://beta.quicklisp.org/quicklisp.lisp
+          sbcl --non-interactive --no-userinit --load quicklisp.lisp \
+            --eval '(quicklisp-quickstart:install :path "C:/ql/")' > ql-install.log 2>&1 || { tail -30 ql-install.log; exit 1; }
+          cp -r dexador /c/ql/local-projects/dexador
+          sbcl --non-interactive --no-userinit --load C:/ql/setup.lisp \
+            --eval '(format t "dist ~A~%" (ql-dist:version (ql-dist:dist "quicklisp")))' \
+            --eval '(ql:quickload :dexador :silent t)' \
+            --eval '(format t "dexador from ~A~%" (asdf:system-source-directory :dexador))'
+
+      - name: Repro (read-timeout.lisp)
+        shell: bash
+        run: |
+          sbcl --non-interactive --no-userinit --load C:/ql/setup.lisp \
+            --load repro-branch/repro/read-timeout.lisp
+
+      - name: New tests (rove)
+        shell: bash
+        run: |
+          sbcl --non-interactive --no-userinit --load C:/ql/setup.lisp \
+            --eval '(ql:quickload :dexador-test :silent t)' \
+            --eval '(let ((r (list (rove:run-test (quote dexador-test::read-timeout-on-a-silent-server))
+                                   (rove:run-test (quote dexador-test::read-timeout-on-a-stalled-body))
+                                   (rove:run-test (quote dexador-test::read-timeout-is-per-read)))))
+                      (format t "~%results: ~S~%" r)
+                      (uiop:quit (if (every (function identity) r) 0 1)))'
+
+      - name: Full dexador-test suite (for the record)
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          sbcl --non-interactive --no-userinit --load C:/ql/setup.lisp \
+            --eval '(ql:quickload :dexador-test :silent t)' \
+            --eval '(uiop:quit (if (rove:run :dexador-test) 0 1))'
