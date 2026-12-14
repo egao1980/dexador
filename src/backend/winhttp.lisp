@@ -107,9 +107,10 @@
   (logior #x00000008                    ; CONNECTED_TO_SERVER
           #x00000800                    ; HANDLE_CLOSING
           #x00020000                    ; HEADERS_AVAILABLE
+          #x00040000                    ; DATA_AVAILABLE
           #x00080000                    ; READ_COMPLETE
           #x00200000                    ; REQUEST_ERROR
-          #x00400000))                  ; SENDREQUEST_COMPLETE
+          #x00400000))                  ; SENDREQUEST_COMPLETE                  ; SENDREQUEST_COMPLETE
 (defconstant +read-buffer-size+ 8192)
 
 (defstruct (async-request (:constructor make-async-request ()))
@@ -144,10 +145,11 @@
              (setf (async-request-connected state) t))
             (:handle-closing
              (setf (async-request-closed state) t))
-            ((:sendrequest-complete :headers-available :read-complete :request-error)
+            ((:sendrequest-complete :headers-available :data-available :read-complete :request-error)
              (setf (async-request-event state) status
                    (async-request-value state)
                    (case status
+                     (:data-available (cffi:mem-ref info :uint32))
                      (:read-complete info-length)
                      ;; WINHTTP_ASYNC_RESULT: DWORD_PTR dwResult, DWORD dwError
                      (:request-error
@@ -272,18 +274,30 @@
               read-timeout))
 
 (defun async-read-body (req state read-timeout)
-  "The response body, each read waiting READ-TIMEOUT seconds at most."
+  "The response body, each wait for data no longer than READ-TIMEOUT seconds.
+   WinHttpReadData waits for all the octets it is asked for, so it only asks
+   for what WinHttpQueryDataAvailable has seen arrive."
   (let ((buffer (cffi:foreign-alloc :uint8 :count +read-buffer-size+)))
     (push buffer (async-request-foreign state))
     (with-fast-output (body :vector)
-      (loop for bytes = (async-call req state :read-complete
-                                    (lambda ()
-                                      (winhttp::%read-data req buffer +read-buffer-size+
-                                                           (cffi:null-pointer)))
-                                    read-timeout)
-            until (zerop bytes)
-            do (dotimes (i bytes)
-                 (fast-write-byte (cffi:mem-aref buffer :uint8 i) body))))))
+      (loop for available = (async-call req state :data-available
+                                        (lambda ()
+                                          (winhttp::%query-data-available
+                                           req (cffi:null-pointer)))
+                                        read-timeout)
+            until (zerop available)
+            do (loop while (plusp available)
+                     do (let* ((wanted (min available +read-buffer-size+))
+                               (bytes (async-call req state :read-complete
+                                                  (lambda ()
+                                                    (winhttp::%read-data req buffer wanted
+                                                                         (cffi:null-pointer)))
+                                                  read-timeout)))
+                          (when (zerop bytes)
+                            (return))
+                          (dotimes (i bytes)
+                            (fast-write-byte (cffi:mem-aref buffer :uint8 i) body))
+                          (decf available bytes)))))))
 
 (defmacro with-async-http ((var user-agent) &body body)
   "Like WITH-HTTP, for an asynchronous session."
