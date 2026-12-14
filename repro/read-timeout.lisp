@@ -37,21 +37,25 @@ call REPLY with the stream. Returns the port."
     (finish-output)))
 
 (defun silent (s)
-  "Say nothing for 10 s."
+  "Say nothing for 20 s."
   (declare (ignore s))
-  (sleep 10))
+  (sleep 20))
 
 (defun stalled (s)
-  "Send the head and 3 of 10 body octets, then say nothing for 10 s."
+  "Send the head and 3 of 10 body octets, then say nothing for 20 s."
   (write-sequence (map '(vector (unsigned-byte 8)) #'char-code
                        (format nil "HTTP/1.1 200 OK~C~CContent-Length: 10~C~C~C~Cabc"
                                #\Return #\Newline #\Return #\Newline #\Return #\Newline))
                   s)
   (finish-output s)
-  (sleep 10))
+  (sleep 20))
 
 (format t "~A ~A, ~A ~A~%" (lisp-implementation-type) (lisp-implementation-version)
         (software-type) (software-version))
 (dotimes (i 3) (try "silent server" #'silent 1))
 (dotimes (i 3) (try "stalled body" #'stalled 1))
 (try "silent server" #'silent 1.5)
+
+(try "silent server" #'silent 2)
+
+(try "silent server" #'silent 3)

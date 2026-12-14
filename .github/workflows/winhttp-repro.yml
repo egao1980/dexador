@@ -79,10 +79,14 @@ jobs:
           sbcl --non-interactive --no-userinit --load C:/ql/setup.lisp \
             --load repro-branch/repro/read-timeout.lisp
 
+      # t/dexador.lisp names DEXADOR.BACKEND.USOCKET outside #-windows (since
+      # upstream bed37df), so it does not read on Windows. A stub package lets
+      # it load; only the three new tests are run.
       - name: New tests (rove)
         shell: bash
         run: |
           sbcl --non-interactive --no-userinit --load C:/ql/setup.lisp \
+            --eval "(defpackage :dexador.backend.usocket (:use) (:export #:request))" \
             --eval '(ql:quickload :dexador-test :silent t)' \
             --eval '(let ((r (list (rove:run-test (quote dexador-test::read-timeout-on-a-silent-server))
                                    (rove:run-test (quote dexador-test::read-timeout-on-a-stalled-body))
@@ -90,11 +94,3 @@ jobs:
                       (format t "~%results: ~S~%" r)
                       (uiop:quit (if (every (function identity) r) 0 1)))'
 
-      - name: Full dexador-test suite (for the record)
-        continue-on-error: true
-        timeout-minutes: 20
-        shell: bash
-        run: |
-          sbcl --non-interactive --no-userinit --load C:/ql/setup.lisp \
-            --eval '(ql:quickload :dexador-test :silent t)' \
-            --eval '(uiop:quit (if (rove:run :dexador-test) 0 1))'
