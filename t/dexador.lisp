@@ -962,9 +962,10 @@
                                                        ((realp answer) (sleep answer) (return))
                                                        ((listp answer)
                                                         (dolist (part answer)
-                                                          (if (realp part)
-                                                              (sleep part)
-                                                              (send part))))
+                                                          (cond ((realp part) (sleep part))
+                                                                ((eq part :close) (return))
+                                                                (t (send part))))
+                                                        (when (member :close answer) (return)))
                                                        (t (send answer)))))))
                                (usocket:socket-close client))))))))))))
     (unwind-protect (funcall fn port log)
@@ -1118,7 +1119,7 @@
   (call-with-raw-server
    (lambda (head conn)
      (declare (ignore head conn))
-     (list response))
+     (list response :close))
    (lambda (port log)
      (declare (ignore log))
      (handler-case
