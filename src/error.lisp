@@ -46,7 +46,11 @@
            ;; Proxy errors
            :socks5-proxy-request-failed
            :http-proxy-connect-failed
-           :proxy-connect-reason))
+           :proxy-connect-reason
+           :response-too-large
+           :response-too-large-limit-name
+           :response-too-large-limit
+           :response-too-large-size))
 (in-package :dexador.error)
 
 (define-condition http-request-failed (error)
@@ -142,3 +146,19 @@ RESPONSE-HEADERS its header block (a string). No TLS handshake was started.")
              (with-slots (uri status reason) condition
                (format stream "The HTTP proxy refused CONNECT to ~A (status=~D~@[ ~A~])."
                        (quri:uri-authority uri) status reason)))))
+
+(define-condition response-too-large (error)
+  ((limit-name :initarg :limit-name :reader response-too-large-limit-name
+               :documentation ":HEADER (*MAX-RESPONSE-HEADER-OCTETS*) or :BODY
+(*MAX-RESPONSE-BODY-OCTETS*).")
+   (limit :initarg :limit :reader response-too-large-limit)
+   (size :initarg :size :initform nil :reader response-too-large-size
+         :documentation "The declared Content-Length, or NIL when the octets
+were counted as they came."))
+  (:documentation "A response went over *MAX-RESPONSE-HEADER-OCTETS* or
+*MAX-RESPONSE-BODY-OCTETS*. Signalled before the octets past the limit are
+kept; the request is not retried and its connection is closed.")
+  (:report (lambda (condition stream)
+             (with-slots (limit-name limit size) condition
+               (format stream "The response ~(~A~) is over the limit of ~D octets~@[ (Content-Length ~D)~]."
+                       limit-name limit size)))))

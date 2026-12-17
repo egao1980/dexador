@@ -7,7 +7,10 @@
   (:import-from #:dexador.util
                 #:ascii-string-to-octets
                 #:+crlf+
-                #:octets)
+                #:octets
+                #:*max-response-body-octets*)
+  (:import-from #:dexador.error
+                #:response-too-large)
   (:import-from #:alexandria #:copy-stream #:assoc-value)
   (:import-from #:babel
                 #:octets-to-string
@@ -179,6 +182,34 @@
             finally
                (boundary-line t)))))
 
+(defun decompress-octets (format body)
+  "BODY (octets) decompressed with chipz FORMAT. Past
+   *MAX-RESPONSE-BODY-OCTETS* decoded octets RESPONSE-TOO-LARGE, before more
+   are kept: a few KB that inflate to GBs stop at the limit."
+  (let ((limit *max-response-body-octets*))
+    (if (null limit)
+        (decompress nil (make-dstate format) body)
+        (let ((state (make-dstate format))
+              (body (coerce body '(simple-array (unsigned-byte 8) (*))))
+              (out (make-array (min (1+ limit) (max 4096 (* 4 (length body))))
+                               :element-type '(unsigned-byte 8)))
+              (in 0)
+              (end 0))
+          (loop
+            (multiple-value-bind (consumed produced)
+                (decompress out state body :input-start in :output-start end)
+              (incf in consumed)
+              (incf end produced)
+              (cond ((> end limit)
+                     (error 'response-too-large :limit-name :body :limit limit))
+                    ((= end (length out))
+                     (setf out (replace (make-array (min (1+ limit) (* 2 (length out)))
+                                                    :element-type '(unsigned-byte 8))
+                                        out)))
+                    ((or (>= in (length body))
+                         (and (zerop consumed) (zerop produced)))
+                     (return (subseq out 0 end))))))))))
+
 (defun decompress-body (content-encoding body)
   (unless content-encoding
     (return-from decompress-body body))
@@ -187,9 +218,9 @@
     ((string= content-encoding "gzip")
      (if (streamp body)
          (chipz:make-decompressing-stream :gzip body)
-         (chipz:decompress nil (chipz:make-dstate :gzip) body)))
+         (decompress-octets :gzip body)))
     ((string= content-encoding "deflate")
      (if (streamp body)
          (chipz:make-decompressing-stream :zlib body)
-         (chipz:decompress nil (chipz:make-dstate :zlib) body)))
+         (decompress-octets :zlib body)))
     (t body)))

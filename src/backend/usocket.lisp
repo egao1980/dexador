@@ -24,7 +24,8 @@
                 :http-request-failed
                 :http-request-not-found
                 :socks5-proxy-request-failed
-                :http-proxy-connect-failed)
+                :http-proxy-connect-failed
+                :response-too-large)
   (:import-from :usocket
                 :socket-connect
                 :socket-stream)
@@ -83,62 +84,81 @@
 
 (defparameter *ca-bundle* nil)
 
-(defun-speedy read-until-crlf*2 (stream)
-  (with-fast-output (buf)
-    (tagbody
-     read-cr
-       (loop for byte of-type (or (unsigned-byte 8) null) = (read-byte stream nil nil)
-             if byte
-               do (fast-write-byte byte buf)
-             else
-               do (go eof)
-             until (= byte (char-code #\Return)))
+(defun-speedy read-until-crlf*2 (stream &optional limit)
+  "Octets from STREAM up to and including CRLFCRLF (or EOF). LIMIT (NIL or
+   an integer): stop once LIMIT octets are in, before CRLFCRLF; the caller
+   compares the length."
+  (let ((n 0))
+    (declare (type fixnum n))
+    (with-fast-output (buf)
+      (macrolet ((put (byte)
+                   `(progn
+                      (fast-write-byte ,byte buf)
+                      (when (and limit (>= (incf n) (the fixnum limit)))
+                        (go eof)))))
+        (tagbody
+          read-cr
+          (loop for byte of-type (or (unsigned-byte 8) null) = (read-byte stream nil nil)
+                if byte
+                  do (put byte)
+                else
+                  do (go eof)
+                until (= byte (char-code #\Return)))
 
-     read-lf
-       (let ((next-byte (read-byte stream nil nil)))
-         (unless next-byte
-           (go eof))
-         (locally (declare (type (unsigned-byte 8) next-byte))
-           (cond
-             ((= next-byte (char-code #\Newline))
-              (fast-write-byte next-byte buf)
-              (go read-cr2))
-             ((= next-byte (char-code #\Return))
-              (fast-write-byte next-byte buf)
-              (go read-lf))
-             (T
-              (fast-write-byte next-byte buf)
-              (go read-cr)))))
+          read-lf
+          (let ((next-byte (read-byte stream nil nil)))
+            (unless next-byte
+              (go eof))
+            (locally (declare (type (unsigned-byte 8) next-byte))
+              (cond
+                ((= next-byte (char-code #\Newline))
+                 (put next-byte)
+                 (go read-cr2))
+                ((= next-byte (char-code #\Return))
+                 (put next-byte)
+                 (go read-lf))
+                (T
+                 (put next-byte)
+                 (go read-cr)))))
 
-     read-cr2
-       (let ((next-byte (read-byte stream nil nil)))
-         (unless next-byte
-           (go eof))
-         (locally (declare (type (unsigned-byte 8) next-byte))
-           (cond
-             ((= next-byte (char-code #\Return))
-              (fast-write-byte next-byte buf)
-              (go read-lf2))
-             (T
-              (fast-write-byte next-byte buf)
-              (go read-cr)))))
+          read-cr2
+          (let ((next-byte (read-byte stream nil nil)))
+            (unless next-byte
+              (go eof))
+            (locally (declare (type (unsigned-byte 8) next-byte))
+              (cond
+                ((= next-byte (char-code #\Return))
+                 (put next-byte)
+                 (go read-lf2))
+                (T
+                 (put next-byte)
+                 (go read-cr)))))
 
-     read-lf2
-       (let ((next-byte (read-byte stream nil nil)))
-         (unless next-byte
-           (go eof))
-         (locally (declare (type (unsigned-byte 8) next-byte))
-           (cond
-             ((= next-byte (char-code #\Newline))
-              (fast-write-byte next-byte buf))
-             ((= next-byte (char-code #\Return))
-              (fast-write-byte next-byte buf)
-              (go read-lf))
-             (T
-              (fast-write-byte next-byte buf)
-              (go read-cr)))))
+          read-lf2
+          (let ((next-byte (read-byte stream nil nil)))
+            (unless next-byte
+              (go eof))
+            (locally (declare (type (unsigned-byte 8) next-byte))
+              (cond
+                ((= next-byte (char-code #\Newline))
+                 (put next-byte))
+                ((= next-byte (char-code #\Return))
+                 (put next-byte)
+                 (go read-lf))
+                (T
+                 (put next-byte)
+                 (go read-cr)))))
 
-     eof)))
+          eof)))))
+
+(defun read-response-head (stream)
+  "The response head from STREAM (READ-UNTIL-CRLF*2); longer than
+   *MAX-RESPONSE-HEADER-OCTETS*: RESPONSE-TOO-LARGE."
+  (let* ((limit *max-response-header-octets*)
+         (buf (read-until-crlf*2 stream (and limit (1+ limit)))))
+    (when (and limit (> (length buf) limit))
+      (error 'response-too-large :limit-name :header :limit limit))
+    buf))
 
 (defvar +empty-body+
   (make-array 0 :element-type '(unsigned-byte 8)))
@@ -170,7 +190,7 @@
                               :finish-callback
                               (lambda ()
                                 (setq finishedp t)))))
-    (let ((buf (read-until-crlf*2 stream)))
+    (let ((buf (read-response-head stream)))
       (declare (type octets buf))
       (when collect-headers
         (fast-write-sequence buf headers-data))
@@ -192,19 +212,30 @@
              (= status 304))) ;; Not Modified
        (setq body +empty-body+))
       ((and content-length (not transfer-encoding-p))
-       (let ((buf (make-array (etypecase content-length
-                                (integer content-length)
-                                (string (parse-integer content-length)))
-                              :element-type '(unsigned-byte 8))))
-         ;; The connection closed before Content-Length octets: the body is
-         ;; incomplete (RFC 9112 §8), not padded with zeros.
-         (when (< (read-sequence buf stream) (length buf))
-           (error 'end-of-file :stream stream))
-         (setq body buf)))
+       (let* ((length (etypecase content-length
+                        (integer content-length)
+                        (string (parse-integer content-length))))
+              (limit *max-response-body-octets*))
+         ;; Refused before the array of the declared length is made.
+         (when (and limit (> length limit))
+           (error 'response-too-large :limit-name :body :limit limit :size length))
+         (let ((buf (make-array length :element-type '(unsigned-byte 8))))
+           ;; The connection closed before Content-Length octets: the body is
+           ;; incomplete (RFC 9112 §8), not padded with zeros.
+           (when (< (read-sequence buf stream) (length buf))
+             (error 'end-of-file :stream stream))
+           (setq body buf))))
       (T
        (setq body-data (make-output-buffer))
-       (loop for buf of-type octets = (read-until-crlf*2 stream)
-             do (funcall parser buf)
+       (loop with limit = *max-response-body-octets*
+             with wire = 0
+             for buf of-type octets = (read-until-crlf*2 stream (and limit (- (1+ limit) wire)))
+             do (incf wire (length buf))
+                ;; Counted on the wire, chunk framing included, before the parser
+                ;; keeps the octets.
+                (when (and limit (> wire limit))
+                  (error 'response-too-large :limit-name :body :limit limit))
+                (funcall parser buf)
              until (or finishedp
                        (zerop (length buf)))
              finally
@@ -306,7 +337,7 @@
                   (write-connect-header uri version buffer proxy-auth))))
     (write-sequence header stream)
     (force-output stream)
-    (let* ((head (map 'string #'code-char (read-until-crlf*2 stream)))
+    (let* ((head (map 'string #'code-char (read-response-head stream)))
            (status-line (subseq head 0 (or (search +crlf-string+ head) (length head))))
            (start (position #\Space status-line))
            (end (and start (position #\Space status-line :start (1+ start))))
@@ -675,7 +706,10 @@
                                              ;; Only technical errors such as disconnection or some
                                              ;; problems with the protocol should be retried automatically.
                                              ;; This solves https://github.com/fukamachi/dexador/issues/137 issue.
-                                             (not http-request-failed))
+                                             (not http-request-failed)
+                                             ;; Nor a response over a size limit: another connection would
+                                             ;; get the same answer.
+                                             (not response-too-large))
                                          (lambda (e)
                                            ;; A read timeout is the server being slow, not a
                                            ;; stale keep-alive connection: resending would
