@@ -14,7 +14,9 @@
                 :*default-read-timeout*
                 :*default-proxy*
                 :*verbose*
-                :*not-verify-ssl*)
+                :*not-verify-ssl*
+                :*max-response-header-octets*
+                :*max-response-body-octets*)
   (:import-from :alexandria
                 :copy-stream
                 :remove-from-plist)
@@ -31,6 +33,8 @@
            :*default-proxy*
            :*verbose*
            :*not-verify-ssl*
+           :*max-response-header-octets*
+           :*max-response-body-octets*
            :*connection-pool*
            :*use-connection-pool*
            :make-connection-pool

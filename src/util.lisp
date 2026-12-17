@@ -26,7 +26,9 @@
            :write-header
            :with-header-output
            :write-connect-header
-           :make-random-string))
+           :make-random-string
+           :*max-response-header-octets*
+           :*max-response-body-octets*))
 (in-package :dexador.util)
 
 (defvar *default-connect-timeout* 10)
@@ -37,6 +39,18 @@
                             #-windows (uiop:getenv "HTTP_PROXY"))
   "If specified will be used as the default value of PROXY in calls to dexador.  Defaults to
  the value of the environment variable HTTPS_PROXY or HTTP_PROXY if not on Windows.")
+
+(defvar *max-response-header-octets* nil
+  "The most octets a response head (status line and headers, or a proxy's
+   CONNECT reply) may take, or NIL: no limit. Past it RESPONSE-TOO-LARGE.
+   The usocket backend only.")
+
+(defvar *max-response-body-octets* nil
+  "The most octets a body read whole (not :WANT-STREAM) may take, or NIL: no
+   limit. A larger Content-Length is refused before the body is read or
+   allocated; a chunked body is counted on the wire; a gzip or deflate body
+   is counted again once decoded. Past it RESPONSE-TOO-LARGE. The decoded
+   count holds on every backend, the others on the usocket backend.")
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defvar *speedy-declaration* '(declare (optimize (speed 3) (safety 0) (space 0) (compilation-speed 0))))

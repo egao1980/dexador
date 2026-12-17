@@ -929,11 +929,11 @@
 
 (defun call-with-raw-server (respond fn)
   "Run a loopback server: each connection's requests (heads only) go to
-   RESPOND, a function of (head connection-number) → a response string;
-   :silent to say nothing for 3 s, or a number of seconds to say nothing for;
-   :close to hang up; or a list of strings to send and seconds to wait in
-   between. FN gets the port and the request log
-   (newest first, (connection-number . head) pairs) as a cons cell."
+   RESPOND, a function of (head connection-number) → a response string (or
+   octet vector); :silent to say nothing for 3 s, or a number of seconds to
+   say nothing for; :close to hang up; or a list of strings (octet vectors)
+   to send and seconds to wait in between. FN gets the port and the request
+   log (newest first, (connection-number . head) pairs) as a cons cell."
   (let* ((server (usocket:socket-listen "127.0.0.1" 0 :reuse-address t
                                                       :element-type '(unsigned-byte 8)))
          (port (usocket:get-local-port server))
@@ -951,7 +951,7 @@
                              (unwind-protect
                                   (let ((s (usocket:socket-stream client)))
                                     (flet ((send (text)
-                                             (write-sequence (babel:string-to-octets text) s)
+                                             (write-sequence (if (stringp text) (babel:string-to-octets text) text) s)
                                              (finish-output s)))
                                       (loop for head = (read-request-head s)
                                             while head
@@ -1177,6 +1177,75 @@
                                                          :keep-alive nil :use-connection-pool nil)))
                  (ok (equalp (babel:string-to-octets "0123456789") result)
                      (format nil "~S" result)))))))
+
+;;; Response size limits: *MAX-RESPONSE-HEADER-OCTETS*,
+;;; *MAX-RESPONSE-BODY-OCTETS* → RESPONSE-TOO-LARGE. Small inputs only.
+
+(defun gzip-bomb ()
+  "gzip -9n of 256 KiB of zeros: 289 octets."
+  (let ((prefix "1f8b0800000000000203edc13101000000c2a0f54fed6d07a0")
+        (suffix "de0022ea0ee200000400"))
+    (flet ((hex (s) (loop for i from 0 below (length s) by 2
+                          collect (parse-integer s :start i :end (+ i 2) :radix 16))))
+      (coerce (append (hex prefix) (make-list 254 :initial-element 0) (hex suffix))
+              '(simple-array (unsigned-byte 8) (*))))))
+
+(defun limit-result (response &key header body)
+  "SHORT-BODY-RESULT for RESPONSE under the limits HEADER and BODY."
+  (let ((dex:*max-response-header-octets* header)
+        (dex:*max-response-body-octets* body))
+    (short-body-result response :keep-alive nil :use-connection-pool nil)))
+
+(defun too-large-p (result name limit)
+  (and (typep result 'dex:response-too-large)
+       (eq name (dex:response-too-large-limit-name result))
+       (eql limit (dex:response-too-large-limit result))))
+
+(deftest response-size-limits
+  #+windows
+  (skip "Windows: WinHTTP backend")
+  #-windows
+  (let ((ok-10 (concatenate 'string (crlf-text "HTTP/1.1 200 OK" "Content-Length: 10") "0123456789")))
+    (testing "no limits: as before"
+      (ok (equalp (babel:string-to-octets "0123456789") (limit-result ok-10))))
+    (testing "a head over *max-response-header-octets*"
+      (let ((long (concatenate 'string "HTTP/1.1 200 OK" (string #\Return) (string #\Newline)
+                               "X-Long: " (make-string 20000 :initial-element #\x))))
+        (ok (too-large-p (limit-result long :header 8192) :header 8192)))
+      (ok (equalp (babel:string-to-octets "0123456789") (limit-result ok-10 :header 8192))
+          "a head under it"))
+    (testing "a declared Content-Length over *max-response-body-octets*: refused before allocating it"
+      (let* ((before #+sbcl (sb-ext:get-bytes-consed) #-sbcl 0)
+             (result (limit-result (crlf-text "HTTP/1.1 200 OK" "Content-Length: 50000000") :body 1000))
+             (consed (- #+sbcl (sb-ext:get-bytes-consed) #-sbcl 0 before)))
+        (ok (too-large-p result :body 1000) (format nil "~A" result))
+        (ok (eql 50000000 (dex:response-too-large-size result)))
+        (ok (< consed 20000000) (format nil "~:D octets consed" consed)))
+      (ok (equalp (babel:string-to-octets "0123456789") (limit-result ok-10 :body 10))
+          "exactly at the limit"))
+    (testing "a chunked body over the limit, counted on the wire"
+      (let ((chunk (format nil "3e8~C~C~A~C~C" #\Return #\Newline (make-string 1000 :initial-element #\a)
+                           #\Return #\Newline)))
+        (ok (too-large-p (limit-result (concatenate 'string
+                                                    (crlf-text "HTTP/1.1 200 OK" "Transfer-Encoding: chunked")
+                                                    chunk chunk chunk
+                                                    (crlf-text "0"))
+                                       :body 1000)
+                         :body 1000))
+        (ok (= 3000 (length (limit-result (concatenate 'string
+                                                       (crlf-text "HTTP/1.1 200 OK" "Transfer-Encoding: chunked")
+                                                       chunk chunk chunk
+                                                       (crlf-text "0"))
+                                          :body 3100)))
+            "under it, read in pieces: the whole body")))
+    (testing "a gzip body that inflates past the limit"
+      (let ((response (concatenate '(vector (unsigned-byte 8))
+                                   (babel:string-to-octets
+                                    (crlf-text "HTTP/1.1 200 OK" "Content-Encoding: gzip" "Content-Length: 289"))
+                                   (gzip-bomb))))
+        (ok (too-large-p (limit-result response :body 1000) :body 1000))
+        (ok (= 262144 (length (limit-result response :body 262144))) "exactly at the limit")
+        (ok (= 262144 (length (limit-result response))) "no limit")))))
 
 (deftest no-body-after-a-304-whatever-content-length-says
   #+windows

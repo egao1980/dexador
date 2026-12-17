@@ -8,7 +8,7 @@
 |#
 
 (defsystem "dexador"
-  :version "0.9.16.6"
+  :version "0.9.16.7"
   :author "Eitaro Fukamachi"
   :license "MIT"
   :defsystem-depends-on ("trivial-features")
@@ -38,7 +38,7 @@
                  (:file "connection-cache")
                  (:file "decoding-stream")
                  (:file "keep-alive-stream")
-                 (:file "body" :depends-on ("encoding" "decoding-stream" "util"))
+                 (:file "body" :depends-on ("encoding" "decoding-stream" "util" "error"))
                  (:file "error")
                  (:file "restarts")
                  (:file "util")
