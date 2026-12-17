@@ -962,9 +962,10 @@
                                                        ((realp answer) (sleep answer) (return))
                                                        ((listp answer)
                                                         (dolist (part answer)
-                                                          (if (realp part)
-                                                              (sleep part)
-                                                              (send part))))
+                                                          (cond ((realp part) (sleep part))
+                                                                ((eq part :close) (return))
+                                                                (t (send part))))
+                                                        (when (member :close answer) (return)))
                                                        (t (send answer)))))))
                                (usocket:socket-close client))))))))))))
     (unwind-protect (funcall fn port log)
@@ -1111,3 +1112,78 @@
                       :connect-timeout 5 :read-timeout 1 :force-string t
                       :use-connection-pool nil :keep-alive nil)
          (ok (equal "abcde" result) (format nil "got ~A after ~,2F s" result secs)))))))
+
+(defun short-body-result (response &rest args)
+  "Ask a loopback server that answers RESPONSE and closes; read the whole
+   body (a stream body too). → the body or the condition."
+  (call-with-raw-server
+   (lambda (head conn)
+     (declare (ignore head conn))
+     (list response :close))
+   (lambda (port log)
+     (declare (ignore log))
+     (handler-case
+         (let ((body (apply #'dex:get (format nil "http://127.0.0.1:~D/" port)
+                            :force-binary t args)))
+           (if (streamp body)
+               (with-open-stream (s body)
+                 (let ((buf (make-array 200 :element-type '(unsigned-byte 8))))
+                   (subseq buf 0 (read-sequence buf s))))
+               body))
+       (error (e) e)))))
+
+(deftest short-body-is-end-of-file
+  #+windows
+  (skip "Windows: WinHTTP backend")
+  #-windows
+  (let ((length-close (concatenate 'string
+                                   (crlf-text "HTTP/1.1 200 OK" "Content-Length: 100" "Connection: close")
+                                   "0123456789"))
+        (length-keep-alive (concatenate 'string
+                                        (crlf-text "HTTP/1.1 200 OK" "Content-Length: 100")
+                                        "0123456789"))
+        (chunked (format nil "~Aa~C~C0123456789~C~C64~C~C0123"
+                         (crlf-text "HTTP/1.1 200 OK" "Transfer-Encoding: chunked")
+                         #\Return #\Newline #\Return #\Newline #\Return #\Newline)))
+    (loop for (name response want-stream keep-alive)
+            in `(("Content-Length, close" ,length-close nil nil)
+                 ("Content-Length, close, stream" ,length-close t nil)
+                 ("Content-Length, keep-alive, stream" ,length-keep-alive t t)
+                 ("chunked" ,chunked nil nil)
+                 ("chunked, stream" ,chunked t nil))
+          do (testing (format nil "~A: the server closes before the end of the body: END-OF-FILE" name)
+               (let ((result (short-body-result response :want-stream want-stream
+                                                         :keep-alive keep-alive
+                                                         :use-connection-pool keep-alive)))
+                 (ok (typep result 'end-of-file) (format nil "~A: ~A" (type-of result) result)))))))
+
+(deftest whole-body-reads-in-full
+  #+windows
+  (skip "Windows: WinHTTP backend")
+  #-windows
+  (let ((length-close (concatenate 'string
+                                   (crlf-text "HTTP/1.1 200 OK" "Content-Length: 10" "Connection: close")
+                                   "0123456789"))
+        (chunked (concatenate 'string
+                              (crlf-text "HTTP/1.1 200 OK" "Transfer-Encoding: chunked")
+                              (crlf-text "a" "0123456789" "0"))))
+    (loop for (name response want-stream)
+            in `(("Content-Length" ,length-close nil)
+                 ("Content-Length, stream" ,length-close t)
+                 ("chunked" ,chunked nil)
+                 ("chunked, stream" ,chunked t))
+          do (testing (format nil "~A: a body that arrives whole reads in full" name)
+               (let ((result (short-body-result response :want-stream want-stream
+                                                         :keep-alive nil :use-connection-pool nil)))
+                 (ok (equalp (babel:string-to-octets "0123456789") result)
+                     (format nil "~S" result)))))))
+
+(deftest no-body-after-a-304-whatever-content-length-says
+  #+windows
+  (skip "Windows: WinHTTP backend")
+  #-windows
+  (testing "304 with Content-Length 100 and no body, then close: an empty body"
+    (let ((response (crlf-text "HTTP/1.1 304 Not Modified" "Content-Length: 100" "Connection: close")))
+      (ok (equalp #() (short-body-result response :keep-alive nil :use-connection-pool nil)))
+      (ok (equalp #() (short-body-result response :want-stream t :keep-alive nil
+                                                  :use-connection-pool nil))))))

@@ -54,6 +54,23 @@ keep-alive-stream), and should handle clean-up of it"
                      :on-close-or-eof on-close-or-eof
                      #+allegro :element-type #+allegro '(unsigned-byte 8))))
 
+(defun end-early (stream)
+  "The connection under STREAM ended before its END octets: close it (it
+   must not go back to a pool) and signal END-OF-FILE."
+  (keep-alive-stream-close-underlying-stream (keep-alive-stream-stream stream) t)
+  (setf (keep-alive-stream-stream stream) nil)
+  (error 'end-of-file :stream stream))
+
+(defmacro with-chunked-end-early ((stream) &body body)
+  "Run BODY, a read of STREAM's chunga stream: a connection that ends
+   before the last chunk signals END-OF-FILE, as a short Content-Length
+   body does."
+  `(handler-bind ((chunga:input-chunking-unexpected-end-of-file
+                    (lambda (c)
+                      (declare (ignore c))
+                      (end-early ,stream))))
+     ,@body))
+
 (defun maybe-close (stream &optional (close-if nil))
   "Will close the underlying stream if close-if is T (unless it is already closed).
    If the stream is already closed or we closed it returns :EOF otherwise NIL."
@@ -68,15 +85,18 @@ keep-alive-stream), and should handle clean-up of it"
       (t nil))))
 
 (defmethod stream-read-byte ((stream keep-alive-stream))
-  "Return :EOF or byte read.  When we hit EOF or finish reading our allowed content,
-   call the close-action on our underlying-stream and return EOF."
+  "Return :EOF or byte read.  When we finish reading our allowed content,
+   call the close-action on our underlying-stream and return EOF.  An EOF
+   before that signals END-OF-FILE."
   (let ((byte :eof)
         (underlying-stream (keep-alive-stream-stream stream)))
     (or (maybe-close stream (<= (keep-alive-stream-end stream) 0))
         (progn
           (setf byte (read-byte underlying-stream nil :eof))
+          (when (eql byte :eof)
+            (end-early stream))
           (decf (keep-alive-stream-end stream) 1)
-          (maybe-close stream (or (<= (keep-alive-stream-end stream) 0) (eql byte :eof)))
+          (maybe-close stream (<= (keep-alive-stream-end stream) 0))
           byte))))
 
 (defmethod stream-read-byte ((stream keep-alive-chunked-stream))
@@ -84,7 +104,8 @@ keep-alive-stream), and should handle clean-up of it"
    call the close-action on our underlying-stream and return :EOF"
   (or (maybe-close stream)
       (if (chunga:chunked-stream-input-chunking-p (chunga-stream stream))
-          (let ((byte (read-byte (chunga-stream stream) nil :eof)))
+          (let ((byte (with-chunked-end-early (stream)
+                        (read-byte (chunga-stream stream) nil :eof))))
             (if (eql byte :eof)
                 (prog1
                     byte
@@ -100,6 +121,9 @@ keep-alive-stream), and should handle clean-up of it"
              (n (read-sequence sequence (keep-alive-stream-stream stream)
                                :start start
                                :end (+ start to-read))))
+        ;; Fewer octets than asked for: the connection ended early.
+        (when (< n (+ start to-read))
+          (end-early stream))
         (decf (keep-alive-stream-end stream) (- n start))
         (maybe-close stream (<= (keep-alive-stream-end stream) 0))
         n)))
@@ -110,7 +134,8 @@ keep-alive-stream), and should handle clean-up of it"
       start
       (if (chunga:chunked-stream-input-chunking-p (chunga-stream stream))
           (prog1
-              (let ((num-read (read-sequence sequence (chunga-stream stream) :start start :end end)))
+              (let ((num-read (with-chunked-end-early (stream)
+                                (read-sequence sequence (chunga-stream stream) :start start :end end))))
                 num-read)
             (maybe-close stream (not (chunga:chunked-stream-input-chunking-p (chunga-stream stream)))))
           start)))
