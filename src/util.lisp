@@ -35,10 +35,11 @@
 (defvar *default-read-timeout* 10)
 (defvar *verbose* nil)
 (defvar *not-verify-ssl* nil)
-(defvar *default-proxy* (or #-windows (uiop:getenv "HTTPS_PROXY")
-                            #-windows (uiop:getenv "HTTP_PROXY"))
+(defvar *default-proxy* (or #-(and windows (not miser)) (uiop:getenv "HTTPS_PROXY")
+                            #-(and windows (not miser)) (uiop:getenv "HTTP_PROXY"))
   "If specified will be used as the default value of PROXY in calls to dexador.  Defaults to
- the value of the environment variable HTTPS_PROXY or HTTP_PROXY if not on Windows.")
+ the value of the environment variable HTTPS_PROXY or HTTP_PROXY when the usocket backend
+ is in use (not on Windows, except on Miser).")
 
 (defvar *max-response-header-octets* nil
   "The most octets a response head (status line and headers, or a proxy's

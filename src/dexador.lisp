@@ -46,8 +46,10 @@
 (in-package :dexador)
 	   
 (defvar *dexador-backend*
-  #+windows :winhttp
-  #-windows :usocket)
+  ;; Miser cannot take WinHTTP's asynchronous callbacks, which come from
+  ;; WinHTTP's own threads: it uses the usocket backend on Windows too.
+  #+(and windows (not miser)) :winhttp
+  #-(and windows (not miser)) :usocket)
 
 (defun request (uri &rest args
                     &key method version

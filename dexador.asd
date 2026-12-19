@@ -8,7 +8,7 @@
 |#
 
 (defsystem "dexador"
-  :version "0.9.16.7"
+  :version "0.9.16.8"
   :author "Eitaro Fukamachi"
   :license "MIT"
   :defsystem-depends-on ("trivial-features")
@@ -25,9 +25,9 @@
                "chipz"
                "cl-base64"
                "usocket"
-               (:feature :windows "winhttp")
-               (:feature :windows "flexi-streams")
-               (:feature (:and (:not :windows) (:not :dexador-no-ssl)) "cl+ssl")
+               (:feature (:and :windows (:not :miser)) "winhttp")
+               (:feature (:and :windows (:not :miser)) "flexi-streams")
+               (:feature (:and (:or (:not :windows) :miser) (:not :dexador-no-ssl)) "cl+ssl")
                "bordeaux-threads"
                "alexandria"
                (:version "uiop" "3.1.1"))
@@ -45,7 +45,7 @@
                  (:module "backend"
                   :depends-on ("encoding" "connection-cache" "decoding-stream" "keep-alive-stream" "body" "error" "restarts" "util")
                   :components
-                  ((:file "usocket" :if-feature (:not :windows))
-                   (:file "winhttp" :if-feature :windows))))))
+                  ((:file "usocket" :if-feature (:or (:not :windows) :miser))
+                   (:file "winhttp" :if-feature (:and :windows (:not :miser))))))))
   :description "Yet another HTTP client for Common Lisp"
   :in-order-to ((test-op (test-op "dexador-test"))))
